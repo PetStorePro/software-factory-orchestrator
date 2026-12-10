@@ -108,13 +108,15 @@ Keep the same runtime to resume interrupted work and avoid duplicate operations.
 
 ## M2 agent budgets
 
-For M2, we chose a budget of 15 percentage points of ChatGPT usage per Issue. The factory will save the starting usage for each applicable quota window and track the increase across Developer runs, Reviewer runs and retries. For example, an Issue that starts at 40% reaches its budget at 55% in the same window. We will check the quota before starting an agent and periodically while it runs, then pause the Issue and record the reason when the budget is reached. Usage reports can arrive late, so some consumption may occur before the pause takes effect.
+The factory checks ChatGPT usage through Codex App Server using the existing ChatGPT login. `ISSUE_QUOTA_BUDGET_POINTS` defaults to 15 percentage points per Issue. An Issue that starts at 40% reaches its budget at 55% in the same window. The factory checks before each agent run, every 30 seconds during the run, and after a successful run. It keeps observed increases separately for each reported quota window across Developer runs, Reviewer runs, retries and restarts. On a detected window reset, it adds the reported usage in the new window to that window's existing total. `status` shows those totals in `agent_quota_windows`.
+
+The Issue is blocked with `issue_quota_budget_exhausted` when any window reaches the limit, or with `chatgpt_quota_unavailable` when a required reading fails. Partial Developer changes remain in the local workspace at the point of interruption. The budget guard blocks publication of incomplete work. A retry of the implementation recreates the workspace. Usage reports can arrive late, so the recorded change can miss usage between readings and the factory can exceed the threshold before it stops.
 
 The intended setup uses a dedicated ChatGPT subscription for the factory, with one active Issue at a time. On a shared subscription, unrelated activity can count toward the measured increase. We chose subscription usage because API key based model calls would introduce separate usage charges.
 
 The factory already enforces a cumulative agent time budget per Issue. `ISSUE_AGENT_BUDGET_SECONDS` defaults to 1800 (30 minutes) and covers Developer, Reviewer and all attempts. CI wait time does not count. Each agent timeout is capped by the remaining budget. If no time remains for an agent, the Issue is blocked with `issue_agent_budget_exhausted`, and the factory can move to the next Issue.
 
-`status` shows `agent_seconds_used` for each Issue. The factory reserves the allowed time before starting an agent and replaces that reservation with elapsed time when the run returns. If the factory crashes, the reservation remains charged. Restarting or retrying keeps the saved total. Retrying an Issue with an exhausted budget requires increasing the cap. The separate subscription percentage budget is still planned.
+`status` shows `agent_seconds_used` for each Issue. The factory reserves the allowed time before starting an agent and replaces that reservation with elapsed time when the run returns. If the factory crashes, the reservation remains charged. Restarting or retrying keeps the saved total. Retrying an Issue with an exhausted budget requires increasing its cap.
 
 ## Safety and limits
 

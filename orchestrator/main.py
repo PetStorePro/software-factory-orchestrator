@@ -15,6 +15,7 @@ from .config import Config, FactoryConfig, SANDBOXES
 from .git_manager import GitManager
 from .github_client import GitHubClient, GitHubError, LABELS
 from .process import FactoryError, agent_running, stop_agent
+from .quota import max_usage
 from .state_manager import StateManager, atomic_json, execution_lock
 from .workflow import Workflow
 
@@ -143,6 +144,11 @@ def factory(args):
                 and state.agent_seconds_used >= config.issue_agent_budget
             ):
                 raise FactoryError("issue_agent_budget_exhausted")
+            if (
+                state.reason == "issue_quota_budget_exhausted"
+                and max_usage(state.agent_quota_windows) >= config.issue_quota_budget
+            ):
+                raise FactoryError("issue_quota_budget_exhausted")
             state.status, state.reason = state.resume_status, None
             states.save(state)
             audit.write(

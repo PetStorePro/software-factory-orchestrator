@@ -67,6 +67,7 @@ class FactoryConfig:
     max_ci_fixes: int = 2
     max_review_cycles: int = 3
     issue_agent_budget: int = 1800
+    issue_quota_budget: int = 15
 
     def __post_init__(self):
         if (
@@ -88,6 +89,7 @@ class FactoryConfig:
             raise ValueError("The orchestrator cannot target itself")
         if (
             not self.required_checks
+            or not 1 <= self.issue_quota_budget <= 100
             or self.max_ci_fixes < 0
             or min(
                 self.poll_interval,
@@ -134,6 +136,7 @@ class FactoryConfig:
             ("poll_interval", "POLL_INTERVAL_SECONDS"),
             ("agent_timeout", "AGENT_TIMEOUT_SECONDS"),
             ("issue_agent_budget", "ISSUE_AGENT_BUDGET_SECONDS"),
+            ("issue_quota_budget", "ISSUE_QUOTA_BUDGET_POINTS"),
             ("ci_timeout", "CI_TIMEOUT_SECONDS"),
             ("max_ci_fixes", "MAX_CI_FIX_ATTEMPTS"),
             ("max_review_cycles", "MAX_REVIEW_CYCLES"),

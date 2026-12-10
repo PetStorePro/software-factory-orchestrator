@@ -28,4 +28,5 @@ class CodexProvider:
             run_id=request.run_id,
             timeout=request.timeout,
             output_schema=request.output_schema,
+            guard=request.guard,
         )

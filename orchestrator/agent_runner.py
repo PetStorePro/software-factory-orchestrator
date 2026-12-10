@@ -105,6 +105,7 @@ class AgentRunner:
         run_id=None,
         timeout=None,
         output_schema=None,
+        guard=None,
     ):
         """Run one agent task and check its completion events and declared safety refusals."""
 
@@ -176,6 +177,14 @@ class AgentRunner:
         self.audit.write(
             **metadata, action="execution_start", status="started", duration=0
         )
+
+        def should_stop():
+            if self.stop():
+                return True
+            if guard is not None:
+                guard()
+            return self.stop()
+
         try:
             result.stdout = execute(
                 args,
@@ -183,7 +192,7 @@ class AgentRunner:
                 env=self.environment(),
                 data=prompt,
                 timeout=timeout if timeout is not None else self.config.timeout,
-                stop=self.stop,
+                stop=should_stop if guard is not None else self.stop,
                 pid_file=self.pid_file,
             )
             result.returncode = 0

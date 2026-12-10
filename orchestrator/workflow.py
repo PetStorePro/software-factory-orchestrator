@@ -5,6 +5,7 @@ import time
 
 from .agents.base import AgentRequest
 from .process import FactoryError, Stopped
+from .quota import max_usage, read_quota, update_usage
 from .review_manager import REVIEW_SCHEMA, ReviewManager
 from .security import scan_secret, validate_changes
 from .state_manager import INACTIVE, READY, WorkflowState
@@ -41,6 +42,7 @@ class Workflow:
             status=status,
             ci_status=state.ci_status,
             agent_seconds_used=state.agent_seconds_used,
+            agent_quota_points_used=max_usage(state.agent_quota_windows),
             error=state.reason,
             evidence=state.urls,
         )
@@ -123,6 +125,8 @@ class Workflow:
                     "review_cycle_limit_reached": "Stopped: the review limit was reached.",
                     "ci_repair_limit_reached": "Stopped: the CI repair limit was reached.",
                     "issue_agent_budget_exhausted": "Stopped: this Issue has used its agent time budget.",
+                    "issue_quota_budget_exhausted": "Stopped: this Issue has reached its ChatGPT usage budget.",
+                    "chatgpt_quota_unavailable": "Stopped: the ChatGPT quota could not be verified.",
                 }.get(
                     state.reason, "Work is blocked. Use the status command for details."
                 )
@@ -252,6 +256,14 @@ class Workflow:
             else:
                 raise FactoryError("unsupported_workflow_checkpoint")
 
+    def check_quota(self, state):
+        state.agent_quota_windows = update_usage(
+            state.agent_quota_windows, read_quota(), time.time()
+        )
+        self.states.save(state)
+        if max_usage(state.agent_quota_windows) >= self.config.issue_quota_budget:
+            raise FactoryError("issue_quota_budget_exhausted")
+
     def run_agent(self, state, provider, role, task, *, output_schema=None):
         """Share one saved time budget across all agent attempts for this Issue."""
 
@@ -260,14 +272,25 @@ class Workflow:
         if remaining <= 0:
             raise FactoryError("issue_agent_budget_exhausted")
         timeout = min(self.config.agent_timeout, remaining)
+        workspace = self.git.export(state)
+        self.check_quota(state)
+        next_check = time.monotonic() + 30
+
+        def guard():
+            nonlocal next_check
+            if time.monotonic() >= next_check:
+                self.check_quota(state)
+                next_check = time.monotonic() + 30
+
         request = AgentRequest(
             role,
             task,
-            self.git.export(state),
+            workspace,
             timeout,
             state.run_id,
             f"issue-{state.issue}",
             output_schema=output_schema,
+            guard=guard,
         )
         # Reserve the full timeout on disk before starting. If the factory crashes,
         # the next run keeps that charge because the actual duration is unknown.
@@ -288,6 +311,10 @@ class Workflow:
             and state.agent_seconds_used >= self.config.issue_agent_budget
         ):
             raise FactoryError("issue_agent_budget_exhausted")
+        if result.error in ("issue_quota_budget_exhausted", "chatgpt_quota_unavailable"):
+            raise FactoryError(result.error)
+        if result.status == "success" and not self.states.stopped():
+            self.check_quota(state)
         return result
 
     def repair(self, state, feedback):

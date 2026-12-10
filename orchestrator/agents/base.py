@@ -1,5 +1,6 @@
 """Define the request and result shared by agent providers."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -16,6 +17,7 @@ class AgentRequest:
     run_id: str
     ticket_id: str
     output_schema: dict | None = None
+    guard: Callable[[], None] | None = None
 
 
 @dataclass

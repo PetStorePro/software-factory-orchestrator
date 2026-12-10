@@ -157,6 +157,11 @@ class WorkflowTests(unittest.TestCase):
     """Check successful work, repair loops, interruptions and blocked Issues."""
 
     def setUp(self):
+        quota = patch(
+            "orchestrator.workflow.read_quota", return_value={"codex:primary": (40, None)}
+        )
+        self.read_quota = quota.start()
+        self.addCleanup(quota.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -234,6 +239,33 @@ class WorkflowTests(unittest.TestCase):
             )
         )
         self.assertEqual(self.github.retry_flags, [False, False])
+
+    def test_quota_budget_stops_reviewer_and_preserves_issue_baseline(self):
+        self.read_quota.side_effect = [
+            {"codex:primary": (40, None)},
+            {"codex:primary": (49, None)},
+            {"codex:primary": (50, None)},
+            {"codex:primary": (55, None)},
+        ]
+        clock = 0
+
+        def review(request):
+            nonlocal clock
+            saved = self.states.all()[0].agent_quota_windows["codex:primary"]
+            self.assertEqual(saved["used_points"], 10)
+            clock += 30
+            request.guard()
+            self.fail("Quota guard should stop the review")
+
+        self.reviewer.run = review
+        with patch("orchestrator.workflow.time.monotonic", side_effect=lambda: clock):
+            result = self.workflow.once()
+
+        self.assertEqual(result.status, "BLOCKED")
+        self.assertEqual(result.reason, "issue_quota_budget_exhausted")
+        saved = self.states.all()[0].agent_quota_windows["codex:primary"]
+        self.assertEqual(saved["used_points"], 15)
+        self.assertEqual(self.github.reviews, {})
 
     def test_issue_agent_budget_survives_stop_and_caps_reviewer_timeout(self):
         self.config = replace(self.config, issue_agent_budget=10)

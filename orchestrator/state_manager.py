@@ -83,6 +83,7 @@ class WorkflowState:
     resume_status: str | None = None
     updated_at: str = field(default_factory=utcnow)
     agent_seconds_used: float = 0
+    agent_quota_windows: dict = field(default_factory=dict)
 
 
 class StateManager:
