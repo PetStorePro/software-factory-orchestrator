@@ -138,6 +138,11 @@ def factory(args):
                     raise FactoryError("review_cycle_limit_reached")
                 # Preserve the failed review and start a fresh review within the remaining limit.
                 state.resume_status = "REVIEWING"
+            if (
+                state.reason == "issue_agent_budget_exhausted"
+                and state.agent_seconds_used >= config.issue_agent_budget
+            ):
+                raise FactoryError("issue_agent_budget_exhausted")
             state.status, state.reason = state.resume_status, None
             states.save(state)
             audit.write(

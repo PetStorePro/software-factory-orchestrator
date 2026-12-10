@@ -235,6 +235,48 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(self.github.retry_flags, [False, False])
 
+    def test_issue_agent_budget_survives_stop_and_caps_reviewer_timeout(self):
+        self.config = replace(self.config, issue_agent_budget=10)
+        clock = 0
+        developer_run = self.developer.run
+        reviewer_timeouts = []
+
+        def stop_developer(request):
+            nonlocal clock
+            self.assertEqual(self.states.all()[0].agent_seconds_used, 10)
+            clock += 3
+            self.states.request_stop()
+            return ProviderResult("failed", error="shutdown_requested")
+
+        def finish_developer(request):
+            nonlocal clock
+            self.assertEqual(request.timeout, 7)
+            clock += 4
+            return developer_run(request)
+
+        def timeout_reviewer(request):
+            nonlocal clock
+            reviewer_timeouts.append(request.timeout)
+            clock += request.timeout
+            return ProviderResult("timeout")
+
+        with patch("orchestrator.workflow.time.monotonic", side_effect=lambda: clock):
+            self.developer.run = stop_developer
+            self.new_workflow().once()
+            saved = self.states.all()[0]
+            self.assertEqual((saved.status, saved.agent_seconds_used), ("IMPLEMENTING", 3))
+
+            self.states.clear_stop()
+            self.developer.run = finish_developer
+            self.reviewer.run = timeout_reviewer
+            result = self.new_workflow().once()
+
+        self.assertEqual(reviewer_timeouts, [3])
+        self.assertEqual(result.status, "BLOCKED")
+        self.assertEqual(result.reason, "issue_agent_budget_exhausted")
+        self.assertEqual(self.states.all()[0].agent_seconds_used, 10)
+        self.assertEqual(self.github.reviews, {})
+
     def test_ci_failure_repairs_current_sha(self):
         self.github.checks = lambda sha, required: {
             name: {

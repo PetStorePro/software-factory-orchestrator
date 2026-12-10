@@ -66,6 +66,7 @@ class FactoryConfig:
     ci_timeout: int = 1800
     max_ci_fixes: int = 2
     max_review_cycles: int = 3
+    issue_agent_budget: int = 1800
 
     def __post_init__(self):
         if (
@@ -91,6 +92,7 @@ class FactoryConfig:
             or min(
                 self.poll_interval,
                 self.agent_timeout,
+                self.issue_agent_budget,
                 self.ci_timeout,
                 self.max_review_cycles,
             )
@@ -131,6 +133,7 @@ class FactoryConfig:
         for name, env in (
             ("poll_interval", "POLL_INTERVAL_SECONDS"),
             ("agent_timeout", "AGENT_TIMEOUT_SECONDS"),
+            ("issue_agent_budget", "ISSUE_AGENT_BUDGET_SECONDS"),
             ("ci_timeout", "CI_TIMEOUT_SECONDS"),
             ("max_ci_fixes", "MAX_CI_FIX_ATTEMPTS"),
             ("max_review_cycles", "MAX_REVIEW_CYCLES"),

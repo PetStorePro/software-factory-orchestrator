@@ -40,6 +40,7 @@ class Workflow:
             action=action,
             status=status,
             ci_status=state.ci_status,
+            agent_seconds_used=state.agent_seconds_used,
             error=state.reason,
             evidence=state.urls,
         )
@@ -121,6 +122,7 @@ class Workflow:
                     "protected_path_changed": "Blocked: changes touch protected files.",
                     "review_cycle_limit_reached": "Stopped: the review limit was reached.",
                     "ci_repair_limit_reached": "Stopped: the CI repair limit was reached.",
+                    "issue_agent_budget_exhausted": "Stopped: this Issue has used its agent time budget.",
                 }.get(
                     state.reason, "Work is blocked. Use the status command for details."
                 )
@@ -153,16 +155,7 @@ class Workflow:
                     {"issue": state.issue_data, "feedback": state.feedback}
                 )
                 scan_secret(task.encode())
-                result = self.developer.run(
-                    AgentRequest(
-                        "developer",
-                        task,
-                        self.git.export(state),
-                        self.config.agent_timeout,
-                        state.run_id,
-                        f"issue-{state.issue}",
-                    )
-                )
+                result = self.run_agent(state, self.developer, "developer", task)
                 if result.status != "success":
                     raise FactoryError(result.error or "developer_failed")
                 self.say(state, "The Developer agent has finished.")
@@ -259,6 +252,44 @@ class Workflow:
             else:
                 raise FactoryError("unsupported_workflow_checkpoint")
 
+    def run_agent(self, state, provider, role, task, *, output_schema=None):
+        """Share one saved time budget across all agent attempts for this Issue."""
+
+        used = state.agent_seconds_used
+        remaining = self.config.issue_agent_budget - used
+        if remaining <= 0:
+            raise FactoryError("issue_agent_budget_exhausted")
+        timeout = min(self.config.agent_timeout, remaining)
+        request = AgentRequest(
+            role,
+            task,
+            self.git.export(state),
+            timeout,
+            state.run_id,
+            f"issue-{state.issue}",
+            output_schema=output_schema,
+        )
+        # Reserve the full timeout on disk before starting. If the factory crashes,
+        # the next run keeps that charge because the actual duration is unknown.
+        state.agent_seconds_used = used + timeout
+        self.states.save(state)
+        started = time.monotonic()
+        result = None
+        try:
+            result = provider.run(request)
+        finally:
+            elapsed = time.monotonic() - started
+            if result is not None and result.status == "timeout":
+                elapsed = max(elapsed, timeout)
+            state.agent_seconds_used = used + elapsed
+            self.states.save(state)
+        if (
+            result.status == "timeout"
+            and state.agent_seconds_used >= self.config.issue_agent_budget
+        ):
+            raise FactoryError("issue_agent_budget_exhausted")
+        return result
+
     def repair(self, state, feedback):
         """Save feedback and return to development without creating another PR."""
 
@@ -310,16 +341,8 @@ class Workflow:
                 }
             )
             scan_secret(task.encode())
-            result = self.reviewer.run(
-                AgentRequest(
-                    "reviewer",
-                    task,
-                    self.git.export(state),
-                    self.config.agent_timeout,
-                    state.run_id,
-                    f"issue-{state.issue}",
-                    output_schema=REVIEW_SCHEMA,
-                )
+            result = self.run_agent(
+                state, self.reviewer, "reviewer", task, output_schema=REVIEW_SCHEMA
             )
             if result.status != "success" or self.git.changes(state):
                 raise FactoryError("reviewer_failed_or_modified_source")

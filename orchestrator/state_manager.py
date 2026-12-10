@@ -82,6 +82,7 @@ class WorkflowState:
     reason: str | None = None
     resume_status: str | None = None
     updated_at: str = field(default_factory=utcnow)
+    agent_seconds_used: float = 0
 
 
 class StateManager:

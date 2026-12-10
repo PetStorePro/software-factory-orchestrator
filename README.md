@@ -106,6 +106,16 @@ For a temporary demo, `ALLOW_MISSING_CI=true` skips CI only when there are no ch
 
 Keep the same runtime to resume interrupted work and avoid duplicate operations. Do not delete state to force a restart. Back it up before upgrades.
 
+## M2 agent budgets
+
+For M2, we chose a budget of 15 percentage points of ChatGPT usage per Issue. The factory will save the starting usage for each applicable quota window and track the increase across Developer runs, Reviewer runs and retries. For example, an Issue that starts at 40% reaches its budget at 55% in the same window. We will check the quota before starting an agent and periodically while it runs, then pause the Issue and record the reason when the budget is reached. Usage reports can arrive late, so some consumption may occur before the pause takes effect.
+
+The intended setup uses a dedicated ChatGPT subscription for the factory, with one active Issue at a time. On a shared subscription, unrelated activity can count toward the measured increase. We chose subscription usage because API key based model calls would introduce separate usage charges.
+
+The factory already enforces a cumulative agent time budget per Issue. `ISSUE_AGENT_BUDGET_SECONDS` defaults to 1800 (30 minutes) and covers Developer, Reviewer and all attempts. CI wait time does not count. Each agent timeout is capped by the remaining budget. If no time remains for an agent, the Issue is blocked with `issue_agent_budget_exhausted`, and the factory can move to the next Issue.
+
+`status` shows `agent_seconds_used` for each Issue. The factory reserves the allowed time before starting an agent and replaces that reservation with elapsed time when the run returns. If the factory crashes, the reservation remains charged. Restarting or retrying keeps the saved total. Retrying an Issue with an exhausted budget requires increasing the cap. The separate subscription percentage budget is still planned.
+
 ## Safety and limits
 
 Developer uses `workspace-write`; Reviewer starts fresh with `read-only` access. The orchestrator handles GitHub authentication and does not forward token variables to agents. Sensitive file changes, suspected secrets and declared safety refusals block publication.
