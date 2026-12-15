@@ -68,6 +68,10 @@ class FactoryConfig:
     max_review_cycles: int = 3
     issue_agent_budget: int = 1800
     issue_quota_budget: int = 15
+    bugsink_url: str = ""
+    bugsink_project_id: int = 0
+    bugsink_per_cycle: int = 1
+    bugsink_per_day: int = 3
 
     def __post_init__(self):
         if (
@@ -103,6 +107,12 @@ class FactoryConfig:
             raise ValueError(
                 "Checks, positive timeouts and bounded retry settings are required"
             )
+        if self.bugsink_url and not (self.bugsink_project_id > 0):
+            raise ValueError("BUGSINK_PROJECT_ID required when BUGSINK_URL is set")
+        if not 1 <= self.bugsink_per_cycle <= 10:
+            raise ValueError("BUGSINK_TICKETS_PER_CYCLE must be 1-10")
+        if not 1 <= self.bugsink_per_day <= 50:
+            raise ValueError("BUGSINK_TICKETS_PER_DAY must be 1-50")
         runtime = self.runtime.expanduser().resolve()
         if overlaps(runtime, ROOT):
             raise ValueError("Runtime must be outside the orchestrator checkout")
@@ -143,4 +153,15 @@ class FactoryConfig:
         ):
             if env in os.environ:
                 values[name] = int(os.environ[env])
+        for name, env in (
+            ("bugsink_url", "BUGSINK_URL"),
+            ("bugsink_project_id", "BUGSINK_PROJECT_ID"),
+            ("bugsink_per_cycle", "BUGSINK_TICKETS_PER_CYCLE"),
+            ("bugsink_per_day", "BUGSINK_TICKETS_PER_DAY"),
+        ):
+            if env in os.environ:
+                if name in ("bugsink_project_id", "bugsink_per_cycle", "bugsink_per_day"):
+                    values[name] = int(os.environ[env])
+                else:
+                    values[name] = os.environ[env]
         return cls(**values)

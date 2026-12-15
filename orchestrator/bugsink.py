@@ -1,0 +1,165 @@
+"""Read Bugsink issues and normalize them into safe, minimal data for GitHub tickets."""
+
+from dataclasses import dataclass
+import json
+import os
+from pathlib import PurePosixPath
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+
+from .audit_logger import AuditLogger
+from .process import FactoryError
+from .security import safe_path, scan_secret
+
+
+@dataclass(frozen=True)
+class BugReport:
+    """Hold only the safe fields needed to create a GitHub issue."""
+
+    bugsink_id: str
+    exception_type: str
+    route: str
+    report_url: str
+    first_seen: str
+    last_seen: str
+
+
+class BugsinkError(FactoryError):
+    """Report a Bugsink request failure with its HTTP status when available."""
+
+    def __init__(self, http_status=None):
+        super().__init__("bugsink_request_failed")
+        self.http_status = http_status
+
+
+class BugsinkClient:
+    """Read Bugsink issues for a single project using a read-only project token."""
+
+    def __init__(self, base_url, project_id, audit, stop=lambda: False):
+        self.base_url = base_url.rstrip("/")
+        self.project_id = project_id
+        self.audit = audit
+        self.stop = stop
+        self.api_path = "/api/canonical/0/issues/"
+
+    def issues(self):
+        """Fetch all unresolved issues for the configured project, following pagination."""
+
+        results = []
+        url = f"{self.base_url}{self.api_path}?project={self.project_id}&state=unresolved&sort=digest_order&order=asc"
+        seen_urls = set()
+        max_pages = 50
+
+        while url and url not in seen_urls and len(seen_urls) < max_pages:
+            seen_urls.add(url)
+            self.audit.write(
+                actor="orchestrator",
+                action="bugsink_request",
+                method="GET",
+                endpoint=self.api_path,
+                status="started",
+            )
+            try:
+                response = self._fetch(url)
+                if not isinstance(response, dict):
+                    raise BugsinkError()
+                issues = response.get("results", [])
+                if not isinstance(issues, list):
+                    raise BugsinkError()
+                results.extend(issues)
+                url = response.get("next")
+                self.audit.write(
+                    actor="orchestrator",
+                    action="bugsink_request",
+                    method="GET",
+                    endpoint=self.api_path,
+                    status="success",
+                )
+            except (HTTPError, URLError, OSError, ValueError, KeyError, TypeError) as error:
+                self.audit.write(
+                    actor="orchestrator",
+                    action="bugsink_request",
+                    method="GET",
+                    endpoint=self.api_path,
+                    status="failed",
+                )
+                status = getattr(error, "code", None) if isinstance(error, HTTPError) else None
+                raise BugsinkError(status) from None
+        return results
+
+    def _fetch(self, url, timeout=15):
+        """Perform a single HTTP GET request with bearer authentication."""
+
+        if self.stop():
+            raise FactoryError("shutdown_requested")
+        token = os.environ.get("BUGSINK_TOKEN", "")
+        if not token:
+            raise FactoryError("bugsink_token_missing")
+        parsed = urlparse(url)
+        if not parsed.scheme or not parsed.netloc:
+            raise BugsinkError()
+        request = Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                data = response.read()
+                return json.loads(data.decode("utf-8"))
+        except HTTPError as error:
+            raise error
+        except URLError as error:
+            raise error
+        except (OSError, ValueError) as error:
+            raise error
+
+
+def normalize(base_url, issue):
+    """Convert a Bugsink issue response into a safe BugReport, rejecting unsafe content."""
+
+    if not isinstance(issue, dict):
+        raise BugsinkError()
+
+    bugsink_id = issue.get("friendly_id") or issue.get("id")
+    if not bugsink_id or not isinstance(bugsink_id, str):
+        raise BugsinkError()
+
+    exception_type = issue.get("calculated_type") or issue.get("calculated_value") or "Unknown"
+    if not isinstance(exception_type, str):
+        raise BugsinkError()
+    exception_type = exception_type[:120]
+
+    route = issue.get("transaction") or "unknown"
+    if not isinstance(route, str):
+        raise BugsinkError()
+    try:
+        route = safe_path(route)
+    except FactoryError:
+        route = "unsafe-path"
+    route = route[:100]
+
+    report_url = f"{base_url.rstrip('/')}/issues/{bugsink_id}/"
+
+    first_seen = issue.get("first_seen") or ""
+    last_seen = issue.get("last_seen") or ""
+    if not isinstance(first_seen, str) or not isinstance(last_seen, str):
+        raise BugsinkError()
+
+    for field in (bugsink_id, exception_type, route, report_url, first_seen, last_seen):
+        try:
+            scan_secret(field.encode("utf-8"))
+        except FactoryError:
+            raise BugsinkError()
+
+    return BugReport(
+        bugsink_id=bugsink_id,
+        exception_type=exception_type,
+        route=route,
+        report_url=report_url,
+        first_seen=first_seen,
+        last_seen=last_seen,
+    )

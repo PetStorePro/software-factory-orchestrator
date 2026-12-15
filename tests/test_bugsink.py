@@ -1,0 +1,358 @@
+"""Test Bugsink client and monitor with fakes, no real network or GitHub calls."""
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from orchestrator.audit_logger import AuditLogger
+from orchestrator.bugsink import BugsinkClient, BugsinkError, normalize
+from orchestrator.bugsink_monitor import BugsinkMonitor, BugsinkState
+from orchestrator.config import FactoryConfig
+from orchestrator.process import FactoryError
+
+
+class FakeGitHub:
+    """Keep GitHub data in memory so monitor tests do not contact GitHub."""
+
+    def __init__(self):
+        self.issues = {}
+
+    def find_issue_by_marker(self, marker):
+        for issue in self.issues.values():
+            if marker in issue.get("body", ""):
+                return issue
+        return None
+
+    def create_issue(self, title, body, labels):
+        number = len(self.issues) + 1
+        self.issues[number] = {
+            "number": number,
+            "title": title,
+            "body": body,
+            "labels": labels,
+        }
+        return self.issues[number]
+
+
+class FakeTransport:
+    """Simulate HTTP responses for Bugsink API calls."""
+
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls = []
+
+    def __call__(self, url, headers, timeout):
+        self.calls.append((url, headers))
+        if not self.responses:
+            raise OSError("No responses configured")
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+class TestBugsinkClient(unittest.TestCase):
+    def test_issues_success(self):
+        transport = FakeTransport(
+            [
+                json.dumps(
+                    {
+                        "results": [
+                            {
+                                "id": "abc",
+                                "friendly_id": "ISSUE-1",
+                                "first_seen": "2026-12-15T10:00:00Z",
+                                "last_seen": "2026-12-15T10:00:00Z",
+                                "calculated_type": "RuntimeException",
+                                "transaction": "/api/products",
+                            }
+                        ],
+                        "next": None,
+                    }
+                ).encode()
+            ]
+        )
+        with patch("orchestrator.bugsink.urlopen", side_effect=transport):
+            os.environ["BUGSINK_TOKEN"] = "test-token"
+            audit = AuditLogger(tempfile.mktemp())
+            client = BugsinkClient("https://bugsink.example.com", 1, audit)
+            issues = client.issues()
+            self.assertEqual(len(issues), 1)
+            self.assertEqual(issues[0]["friendly_id"], "ISSUE-1")
+            del os.environ["BUGSINK_TOKEN"]
+
+    def test_issues_pagination(self):
+        transport = FakeTransport(
+            [
+                json.dumps(
+                    {
+                        "results": [{"id": "a", "friendly_id": "A"}],
+                        "next": "https://bugsink.example.com/api/canonical/0/issues/?cursor=xyz",
+                    }
+                ).encode(),
+                json.dumps({"results": [{"id": "b", "friendly_id": "B"}], "next": None}).encode(),
+            ]
+        )
+        with patch("orchestrator.bugsink.urlopen", side_effect=transport):
+            os.environ["BUGSINK_TOKEN"] = "test-token"
+            audit = AuditLogger(tempfile.mktemp())
+            client = BugsinkClient("https://bugsink.example.com", 1, audit)
+            issues = client.issues()
+            self.assertEqual(len(issues), 2)
+            del os.environ["BUGSINK_TOKEN"]
+
+    def test_issues_malformed_json(self):
+        transport = FakeTransport([b"not json"])
+        with patch("orchestrator.bugsink.urlopen", side_effect=transport):
+            os.environ["BUGSINK_TOKEN"] = "test-token"
+            audit = AuditLogger(tempfile.mktemp())
+            client = BugsinkClient("https://bugsink.example.com", 1, audit)
+            with self.assertRaises(BugsinkError):
+                client.issues()
+            del os.environ["BUGSINK_TOKEN"]
+
+    def test_issues_missing_token(self):
+        if "BUGSINK_TOKEN" in os.environ:
+            del os.environ["BUGSINK_TOKEN"]
+        audit = AuditLogger(tempfile.mktemp())
+        client = BugsinkClient("https://bugsink.example.com", 1, audit)
+        with self.assertRaises(FactoryError):
+            client.issues()
+
+
+class TestNormalize(unittest.TestCase):
+    def test_normalize_success(self):
+        issue = {
+            "id": "abc",
+            "friendly_id": "ISSUE-1",
+            "first_seen": "2026-12-15T10:00:00Z",
+            "last_seen": "2026-12-15T10:00:00Z",
+            "calculated_type": "RuntimeException",
+            "transaction": "/api/products",
+        }
+        report = normalize("https://bugsink.example.com", issue)
+        self.assertEqual(report.bugsink_id, "ISSUE-1")
+        self.assertEqual(report.exception_type, "RuntimeException")
+        self.assertEqual(report.route, "/api/products")
+        self.assertEqual(report.report_url, "https://bugsink.example.com/issues/ISSUE-1/")
+
+    def test_normalize_unsafe_path(self):
+        issue = {
+            "id": "abc",
+            "friendly_id": "ISSUE-1",
+            "first_seen": "2026-12-15T10:00:00Z",
+            "last_seen": "2026-12-15T10:00:00Z",
+            "calculated_type": "RuntimeException",
+            "transaction": "/etc/passwd",
+        }
+        with self.assertRaises(BugsinkError):
+            normalize("https://bugsink.example.com", issue)
+
+    def test_normalize_missing_fields(self):
+        issue = {"id": "abc"}
+        with self.assertRaises(BugsinkError):
+            normalize("https://bugsink.example.com", issue)
+
+
+class TestBugsinkMonitor(unittest.TestCase):
+    def test_baseline_records_no_tickets(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime = Path(tmpdir)
+            config = FactoryConfig(
+                repository="test/app",
+                bugsink_url="https://bugsink.example.com",
+                bugsink_project_id=1,
+                bugsink_per_cycle=1,
+                bugsink_per_day=3,
+            )
+            github = FakeGitHub()
+            audit = AuditLogger(runtime / "audit.jsonl")
+
+            issues = [
+                {
+                    "id": "a",
+                    "friendly_id": "A",
+                    "first_seen": "2026-12-15T10:00:00Z",
+                    "last_seen": "2026-12-15T10:00:00Z",
+                    "calculated_type": "Error",
+                    "transaction": "/api/test",
+                }
+            ]
+
+            with patch.object(BugsinkMonitor, "_fetch_issues", return_value=issues):
+                monitor = BugsinkMonitor(config, runtime, github, audit)
+                monitor.poll()
+
+            state_file = runtime / "bugsink-state.json"
+            self.assertTrue(state_file.exists())
+            state = json.loads(state_file.read_text())
+            self.assertEqual(state["baseline_ids"], ["A"])
+            self.assertEqual(len(github.issues), 0)
+
+    def test_new_issue_creates_ticket(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime = Path(tmpdir)
+            config = FactoryConfig(
+                repository="test/app",
+                bugsink_url="https://bugsink.example.com",
+                bugsink_project_id=1,
+                bugsink_per_cycle=1,
+                bugsink_per_day=3,
+            )
+            github = FakeGitHub()
+            audit = AuditLogger(runtime / "audit.jsonl")
+
+            state_file = runtime / "bugsink-state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "baseline_ids": ["A"],
+                        "created": {},
+                        "seen": ["A"],
+                        "day": "2026-12-15",
+                        "count": 0,
+                    }
+                )
+            )
+
+            new_issue = {
+                "id": "b",
+                "friendly_id": "B",
+                "first_seen": "2026-12-15T11:00:00Z",
+                "last_seen": "2026-12-15T11:00:00Z",
+                "calculated_type": "NullPointerException",
+                "transaction": "/api/products",
+            }
+
+            with patch.object(BugsinkMonitor, "_fetch_issues", return_value=[new_issue]):
+                monitor = BugsinkMonitor(config, runtime, github, audit)
+                monitor.poll()
+
+            self.assertEqual(len(github.issues), 1)
+            issue = list(github.issues.values())[0]
+            self.assertIn("NullPointerException", issue["title"])
+            self.assertIn("<!-- bugsink:B -->", issue["body"])
+            self.assertIn("ai-ready", issue["labels"])
+
+    def test_marker_recovery_prevents_duplicate(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime = Path(tmpdir)
+            config = FactoryConfig(
+                repository="test/app",
+                bugsink_url="https://bugsink.example.com",
+                bugsink_project_id=1,
+                bugsink_per_cycle=1,
+                bugsink_per_day=3,
+            )
+            github = FakeGitHub()
+            github.issues[10] = {
+                "number": 10,
+                "title": "Existing",
+                "body": "Content\n<!-- bugsink:C -->",
+                "labels": [],
+            }
+            audit = AuditLogger(runtime / "audit.jsonl")
+
+            state_file = runtime / "bugsink-state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "baseline_ids": ["A"],
+                        "created": {},
+                        "seen": ["A"],
+                        "day": "2026-12-15",
+                        "count": 0,
+                    }
+                )
+            )
+
+            issue = {
+                "id": "c",
+                "friendly_id": "C",
+                "first_seen": "2026-12-15T11:00:00Z",
+                "last_seen": "2026-12-15T11:00:00Z",
+                "calculated_type": "Error",
+                "transaction": "/api/test",
+            }
+
+            with patch.object(BugsinkMonitor, "_fetch_issues", return_value=[issue]):
+                monitor = BugsinkMonitor(config, runtime, github, audit)
+                monitor.poll()
+
+            self.assertEqual(len(github.issues), 1)
+            state = json.loads(state_file.read_text())
+            self.assertEqual(state["created"], {"C": 10})
+
+    def test_per_cycle_cap(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime = Path(tmpdir)
+            config = FactoryConfig(
+                repository="test/app",
+                bugsink_url="https://bugsink.example.com",
+                bugsink_project_id=1,
+                bugsink_per_cycle=1,
+                bugsink_per_day=3,
+            )
+            github = FakeGitHub()
+            audit = AuditLogger(runtime / "audit.jsonl")
+
+            state_file = runtime / "bugsink-state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "baseline_ids": ["A"],
+                        "created": {},
+                        "seen": ["A"],
+                        "day": "2026-12-15",
+                        "count": 0,
+                    }
+                )
+            )
+
+            issues = [
+                {
+                    "id": "b",
+                    "friendly_id": "B",
+                    "first_seen": "2026-12-15T11:00:00Z",
+                    "last_seen": "2026-12-15T11:00:00Z",
+                    "calculated_type": "Error",
+                    "transaction": "/api/test",
+                },
+                {
+                    "id": "c",
+                    "friendly_id": "C",
+                    "first_seen": "2026-12-15T12:00:00Z",
+                    "last_seen": "2026-12-15T12:00:00Z",
+                    "calculated_type": "Error",
+                    "transaction": "/api/test",
+                },
+            ]
+
+            with patch.object(BugsinkMonitor, "_fetch_issues", return_value=issues):
+                monitor = BugsinkMonitor(config, runtime, github, audit)
+                monitor.poll()
+
+            self.assertEqual(len(github.issues), 1)
+            state = json.loads(state_file.read_text())
+            self.assertEqual(state["count"], 1)
+
+    def test_not_configured_noops(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime = Path(tmpdir)
+            config = FactoryConfig(
+                repository="test/app",
+                bugsink_url="",
+                bugsink_project_id=0,
+            )
+            github = FakeGitHub()
+            audit = AuditLogger(runtime / "audit.jsonl")
+            monitor = BugsinkMonitor(config, runtime, github, audit)
+            monitor.poll()
+            self.assertEqual(len(github.issues), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,6 +11,7 @@ from urllib.parse import quote
 from .agent_runner import AgentRunner
 from .agents import create_provider
 from .audit_logger import AuditLogger
+from .bugsink_monitor import BugsinkMonitor
 from .config import Config, FactoryConfig, SANDBOXES
 from .git_manager import GitManager
 from .github_client import GitHubClient, GitHubError, LABELS
@@ -171,6 +172,9 @@ def factory(args):
         github = GitHubClient(
             config.repository, audit, states.stopped if live else lambda: False
         )
+        monitor = BugsinkMonitor(
+            config, config.runtime, github, audit, states.stopped if live else lambda: False
+        )
         info = github.repository_info()
         try:
             github.get(f"branches/{quote(config.base_branch, safe='')}")
@@ -191,6 +195,7 @@ def factory(args):
             "missing_labels": sorted(missing),
             "allow_missing_ci": config.allow_missing_ci,
             "live_allowed": not missing and base_exists,
+            "bugsink_configured": bool(config.bugsink_url and config.bugsink_project_id),
         }
         atomic_json(config.runtime / "preflight.json", report)
         if not live or not report["live_allowed"]:
@@ -214,6 +219,7 @@ def factory(args):
             progress=show_progress,
         )
         while not states.stopped():
+            monitor.poll()
             workflow.once()
             if args.command == "once":
                 break

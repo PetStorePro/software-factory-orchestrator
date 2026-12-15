@@ -268,3 +268,25 @@ class GitHubClient:
                 return self.publish_review(pr, report, [])
             raise
         return {"id": result["id"], "url": result.get("html_url")}
+
+    def find_issue_by_marker(self, marker):
+        """Search for an open issue containing the given HTML marker in its body."""
+
+        query = f"repo:{self.repository} is:issue {quote(marker, safe='')}"
+        result = self.api(f"search/issues?q={query}")
+        items = result.get("items", [])
+        if not isinstance(items, list):
+            return None
+        for item in items:
+            if "pull_request" not in item and marker in (item.get("body") or ""):
+                return item
+        return None
+
+    def create_issue(self, title, body, labels):
+        """Create a new GitHub issue with the given title, body, and labels."""
+
+        return self.api(
+            f"{self.prefix}/issues",
+            "POST",
+            {"title": title, "body": body, "labels": labels},
+        )
