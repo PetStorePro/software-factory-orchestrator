@@ -46,7 +46,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         return standalone(args) if args.command == "run" else factory(args)
-    except FactoryError, OSError, ValueError, KeyError, TypeError:
+    except (FactoryError, OSError, ValueError, KeyError, TypeError) as e:
+        import traceback
+        traceback.print_exc()
         print(
             "Operation blocked. Check configuration and audit records. Supported provider: codex."
         )
