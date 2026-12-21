@@ -16,6 +16,7 @@ from orchestrator.bugsink import (
 )
 from orchestrator.bugsink_monitor import BugsinkMonitor, BugsinkState
 from orchestrator.config import FactoryConfig
+from orchestrator.github_client import GitHubError
 from orchestrator.process import FactoryError
 
 
@@ -40,6 +41,14 @@ class FakeGitHub:
             "labels": labels,
         }
         return self.issues[number]
+
+
+class FakeAudit:
+    def __init__(self):
+        self.events = []
+
+    def write(self, **event):
+        self.events.append(event)
 
 
 class FakeTransport:
@@ -366,6 +375,123 @@ class TestBugsinkMonitor(unittest.TestCase):
             self.assertIn("NullPointerException", issue["title"])
             self.assertIn("<!-- bugsink:B -->", issue["body"])
             self.assertEqual(issue["labels"], ["bug", "ai-ready"])
+
+    def test_ticket_creation_failure_is_audited_and_retried(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime = Path(tmpdir)
+            config = FactoryConfig(
+                repository="test/app",
+                bugsink_url="https://bugsink.example.com",
+                bugsink_project_id=1,
+                bugsink_per_cycle=1,
+                bugsink_per_day=3,
+            )
+
+            class FailOnceGitHub(FakeGitHub):
+                attempts = 0
+
+                def create_issue(self, title, body, labels):
+                    self.attempts += 1
+                    if self.attempts == 1:
+                        raise OSError("token=must-not-be-recorded")
+                    return super().create_issue(title, body, labels)
+
+            github = FailOnceGitHub()
+            audit = FakeAudit()
+            state_file = runtime / "bugsink-state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "baseline_complete": True,
+                        "baseline_ids": [],
+                        "created": {},
+                        "seen": [],
+                        "day": "2026-12-21",
+                        "count": 0,
+                    }
+                )
+            )
+            issue = {
+                "id": "b",
+                "friendly_id": "B",
+                "first_seen": "2026-12-21T11:00:00Z",
+                "last_seen": "2026-12-21T11:00:00Z",
+                "calculated_type": "NullPointerException",
+                "transaction": "/api/products",
+            }
+            monitor = BugsinkMonitor(config, runtime, github, audit)
+            saved_states = []
+            with (
+                patch.object(monitor, "_fetch_issues", return_value=[issue]),
+                patch.object(
+                    monitor,
+                    "_save_state",
+                    side_effect=lambda state: saved_states.append(
+                        (dict(state.created), set(state.seen))
+                    ),
+                ),
+            ):
+                monitor.poll()
+                monitor.poll()
+
+            failure = audit.events[0]
+            self.assertEqual(failure["action"], "bugsink_ticket_creation_failed")
+            self.assertEqual(failure["error_code"], "io_error")
+            self.assertEqual(failure["status"], "failed")
+            self.assertNotIn("must-not-be-recorded", json.dumps(failure))
+            self.assertEqual(saved_states[0], ({}, set()))
+            self.assertEqual(saved_states[1], ({"B": 1}, {"B"}))
+            self.assertEqual(len(github.issues), 1)
+
+    def test_ticket_creation_failure_records_safe_github_status(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime = Path(tmpdir)
+            config = FactoryConfig(
+                repository="test/app",
+                bugsink_url="https://bugsink.example.com",
+                bugsink_project_id=1,
+                bugsink_per_cycle=1,
+                bugsink_per_day=3,
+            )
+            github = FakeGitHub()
+            audit = FakeAudit()
+            state_file = runtime / "bugsink-state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "baseline_complete": True,
+                        "baseline_ids": [],
+                        "created": {},
+                        "seen": [],
+                        "day": "2026-12-21",
+                        "count": 0,
+                    }
+                )
+            )
+            issue = {
+                "id": "b",
+                "friendly_id": "B",
+                "first_seen": "2026-12-21T11:00:00Z",
+                "last_seen": "2026-12-21T11:00:00Z",
+                "calculated_type": "NullPointerException",
+                "transaction": "/api/products",
+            }
+            monitor = BugsinkMonitor(config, runtime, github, audit)
+            with (
+                patch.object(monitor, "_fetch_issues", return_value=[issue]),
+                patch.object(
+                    github,
+                    "create_issue",
+                    side_effect=GitHubError(503),
+                ),
+                patch.object(monitor, "_save_state"),
+            ):
+                monitor.poll()
+
+            self.assertEqual(audit.events[0]["error_code"], "github_request_failed")
+            self.assertEqual(audit.events[0]["http_status"], 503)
+            self.assertEqual(audit.events[0]["status"], "failed")
+            self.assertNotIn("created", monitor._load_state().created)
 
     def test_only_known_business_routes_are_marked_ai_ready(self):
         with tempfile.TemporaryDirectory() as tmpdir:
