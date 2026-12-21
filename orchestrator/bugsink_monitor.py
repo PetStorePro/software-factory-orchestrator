@@ -12,6 +12,14 @@ from .github_client import GitHubClient
 from .process import FactoryError
 from .state_manager import atomic_json
 
+AUTO_READY_ROUTE_PREFIXES = (
+    "/api/alerts",
+    "/api/dashboard",
+    "/api/inventory",
+    "/api/products",
+    "/api/sales",
+)
+
 
 def utcnow():
     return datetime.now(timezone.utc).isoformat()
@@ -170,7 +178,8 @@ class BugsinkMonitor:
 
 {marker}
 """
-        issue = self.github.create_issue(title, body, [self.config.issue_label])
+        labels = self._ticket_labels(report)
+        issue = self.github.create_issue(title, body, labels)
         state.created[bugsink_id] = issue["number"]
         state.seen.add(bugsink_id)
         state.count += 1
@@ -180,5 +189,17 @@ class BugsinkMonitor:
             bugsink_id=bugsink_id,
             issue=issue["number"],
             report_url=report.report_url,
+            auto_ready=self.config.issue_label in labels,
             status="success",
         )
+
+    def _ticket_labels(self, report):
+        labels = ["bug"]
+        route = report.route
+        is_known_business_route = any(
+            route == prefix or route.startswith(f"{prefix}/")
+            for prefix in AUTO_READY_ROUTE_PREFIXES
+        )
+        if is_known_business_route and self.config.issue_label not in labels:
+            labels.append(self.config.issue_label)
+        return labels

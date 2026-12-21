@@ -53,6 +53,8 @@ Create these labels in the target repository:
 ai-ready · ai-in-progress · ai-review · ai-blocked · READY_FOR_HUMAN_REVIEW
 ```
 
+When Bugsink is enabled, also create the `bug` label. Every imported Bugsink issue gets `bug`; only known business API route families (`/api/alerts`, `/api/dashboard`, `/api/inventory`, `/api/products`, `/api/sales`) also get the configured factory label (`GITHUB_ISSUE_LABEL`, default `ai-ready`) and enter the factory queue. Auth, audit, admin, demo, unknown, and unsafe routes remain `bug`-only for human triage.
+
 Load your trusted local configuration in each terminal you use:
 
 ```bash

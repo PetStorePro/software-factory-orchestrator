@@ -365,7 +365,70 @@ class TestBugsinkMonitor(unittest.TestCase):
             issue = list(github.issues.values())[0]
             self.assertIn("NullPointerException", issue["title"])
             self.assertIn("<!-- bugsink:B -->", issue["body"])
-            self.assertIn("ai-ready", issue["labels"])
+            self.assertEqual(issue["labels"], ["bug", "ai-ready"])
+
+    def test_only_known_business_routes_are_marked_ai_ready(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime = Path(tmpdir)
+            config = FactoryConfig(
+                repository="test/app",
+                bugsink_url="https://bugsink.example.com",
+                bugsink_project_id=1,
+                bugsink_per_cycle=10,
+                bugsink_per_day=10,
+            )
+            github = FakeGitHub()
+            audit = AuditLogger(runtime / "audit.jsonl")
+            state_file = runtime / "bugsink-state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "baseline_complete": True,
+                        "baseline_ids": [],
+                        "created": {},
+                        "seen": [],
+                        "day": "2026-12-15",
+                        "count": 0,
+                    }
+                )
+            )
+            routes = {
+                "/api/products/{id}": ["bug", "ai-ready"],
+                "/api/inventory/adjustments": ["bug", "ai-ready"],
+                "/api/sales": ["bug", "ai-ready"],
+                "/api/auth/login": ["bug"],
+                "/api/audit-logs": ["bug"],
+                "/api/admin/users": ["bug"],
+                "/api/demo/bugsink/error": ["bug"],
+                "/api/products-not-real": ["bug"],
+                "unknown": ["bug"],
+                "unsafe-path": ["bug"],
+            }
+            issues = [
+                {
+                    "id": f"id-{index}",
+                    "friendly_id": f"BUG-{index}",
+                    "first_seen": f"2026-12-15T11:{index:02}:00Z",
+                    "last_seen": f"2026-12-15T11:{index:02}:00Z",
+                    "calculated_type": "IllegalStateException",
+                    "transaction": route,
+                }
+                for index, route in enumerate(routes)
+            ]
+
+            with patch.object(BugsinkMonitor, "_fetch_issues", return_value=issues):
+                monitor = BugsinkMonitor(config, runtime, github, audit)
+                monitor.poll()
+
+            actual_labels = {
+                issue["body"].split("<!-- bugsink:")[1].split(" -->")[0]:
+                issue["labels"]
+                for issue in github.issues.values()
+            }
+            self.assertEqual(actual_labels, {
+                f"BUG-{index}": labels
+                for index, labels in enumerate(routes.values())
+            })
 
     def test_marker_recovery_prevents_duplicate(self):
         with tempfile.TemporaryDirectory() as tmpdir:
