@@ -85,6 +85,11 @@ class FakeResponse:
 
 
 class TestBugsinkClient(unittest.TestCase):
+    def _audit_logger(self):
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        return AuditLogger(Path(temporary_directory.name) / "audit.jsonl")
+
     def test_issues_success(self):
         transport = FakeTransport(
             [
@@ -97,7 +102,7 @@ class TestBugsinkClient(unittest.TestCase):
                                 "first_seen": "2026-12-15T10:00:00Z",
                                 "last_seen": "2026-12-15T10:00:00Z",
                                 "calculated_type": "RuntimeException",
-                                "transaction": "/api/products",
+                                "transaction": "GET /api/products",
                             }
                         ],
                         "next": None,
@@ -107,7 +112,7 @@ class TestBugsinkClient(unittest.TestCase):
         )
         with patch("orchestrator.bugsink.build_opener", return_value=transport):
             with patch.dict(os.environ, {"BUGSINK_TOKEN": "test-token"}):
-                audit = AuditLogger(tempfile.mktemp())
+                audit = self._audit_logger()
                 client = BugsinkClient("https://bugsink.example.com", 1, audit)
                 issues = client.issues()
                 self.assertEqual(len(issues), 1)
@@ -129,7 +134,7 @@ class TestBugsinkClient(unittest.TestCase):
         )
         with patch("orchestrator.bugsink.build_opener", return_value=transport):
             with patch.dict(os.environ, {"BUGSINK_TOKEN": "test-token"}):
-                audit = AuditLogger(tempfile.mktemp())
+                audit = self._audit_logger()
                 client = BugsinkClient("https://bugsink.example.com", 1, audit)
                 issues = client.issues()
                 self.assertEqual(len(issues), 2)
@@ -147,7 +152,7 @@ class TestBugsinkClient(unittest.TestCase):
         )
         with patch("orchestrator.bugsink.build_opener", return_value=transport):
             with patch.dict(os.environ, {"BUGSINK_TOKEN": "test-token"}):
-                audit = AuditLogger(tempfile.mktemp())
+                audit = self._audit_logger()
                 client = BugsinkClient("https://bugsink.example.com", 1, audit)
                 with self.assertRaises(BugsinkError):
                     client.issues()
@@ -175,7 +180,7 @@ class TestBugsinkClient(unittest.TestCase):
         transport = FakeTransport([b"not json"])
         with patch("orchestrator.bugsink.build_opener", return_value=transport):
             with patch.dict(os.environ, {"BUGSINK_TOKEN": "test-token"}):
-                audit = AuditLogger(tempfile.mktemp())
+                audit = self._audit_logger()
                 client = BugsinkClient("https://bugsink.example.com", 1, audit)
                 with self.assertRaises(BugsinkError):
                     client.issues()
@@ -183,7 +188,7 @@ class TestBugsinkClient(unittest.TestCase):
     def test_issues_missing_token(self):
         with patch.dict(os.environ):
             os.environ.pop("BUGSINK_TOKEN", None)
-            audit = AuditLogger(tempfile.mktemp())
+            audit = self._audit_logger()
             client = BugsinkClient("https://bugsink.example.com", 1, audit)
             with self.assertRaises(FactoryError):
                 client.issues()
@@ -197,7 +202,7 @@ class TestNormalize(unittest.TestCase):
             "first_seen": "2026-12-15T10:00:00Z",
             "last_seen": "2026-12-15T10:00:00Z",
             "calculated_type": "RuntimeException",
-            "transaction": "/api/products",
+            "transaction": "GET /api/products",
         }
         report = normalize("https://bugsink.example.com", issue)
         self.assertEqual(report.bugsink_id, "ISSUE-1")
@@ -205,20 +210,28 @@ class TestNormalize(unittest.TestCase):
         self.assertEqual(report.route, "/api/products")
         self.assertEqual(report.report_url, "https://bugsink.example.com/issues/ISSUE-1/")
 
-    def test_normalize_unsafe_path(self):
-        issue = {
-            "id": "abc",
-            "friendly_id": "ISSUE-1",
-            "first_seen": "2026-12-15T10:00:00Z",
-            "last_seen": "2026-12-15T10:00:00Z",
-            "calculated_type": "RuntimeException",
-            "transaction": "/etc/passwd",
-        }
-        with self.assertRaises(BugsinkError):
-            normalize("https://bugsink.example.com", issue)
+    def test_normalize_unsafe_routes_to_triage_placeholder(self):
+        for route in (
+            "/etc/passwd",
+            "/api/products/../auth",
+            "/api/products/%2e%2e/auth",
+            r"/api/products\..\auth",
+            "GET /api/products/../auth",
+        ):
+            with self.subTest(route=route):
+                issue = {
+                    "id": "abc",
+                    "friendly_id": "ISSUE-1",
+                    "first_seen": "2026-12-15T10:00:00Z",
+                    "last_seen": "2026-12-15T10:00:00Z",
+                    "calculated_type": "RuntimeException",
+                    "transaction": route,
+                }
+                report = normalize("https://bugsink.example.com", issue)
+                self.assertEqual(report.route, "unsafe-path")
 
     def test_normalize_missing_fields(self):
-        issue = {"id": "abc"}
+        issue = {}
         with self.assertRaises(BugsinkError):
             normalize("https://bugsink.example.com", issue)
 
@@ -519,13 +532,13 @@ class TestBugsinkMonitor(unittest.TestCase):
                 )
             )
             routes = {
-                "/api/products/{id}": ["bug", "ai-ready"],
-                "/api/inventory/adjustments": ["bug", "ai-ready"],
-                "/api/sales": ["bug", "ai-ready"],
+                "GET /api/products/{id}": ["bug", "ai-ready"],
+                "POST /api/inventory/adjustments": ["bug", "ai-ready"],
+                "POST /api/sales": ["bug", "ai-ready"],
                 "/api/auth/login": ["bug"],
                 "/api/audit-logs": ["bug"],
                 "/api/admin/users": ["bug"],
-                "/api/demo/bugsink/error": ["bug"],
+                "GET /api/demo/bugsink/error": ["bug"],
                 "/api/products-not-real": ["bug"],
                 "unknown": ["bug"],
                 "unsafe-path": ["bug"],

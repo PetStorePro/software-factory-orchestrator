@@ -4,12 +4,12 @@ from dataclasses import dataclass
 import json
 import os
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .audit_logger import AuditLogger
 from .process import FactoryError
-from .security import safe_path, scan_secret
+from .security import scan_secret
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,26 @@ class BugsinkError(FactoryError):
 class _NoRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, request, file, code, message, headers, new_url):
         return None
+
+
+HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+
+
+def _safe_transaction_route(route):
+    if " " in route:
+        method, route = route.split(" ", 1)
+        if method not in HTTP_METHODS:
+            raise FactoryError("unsafe_transaction_route")
+    decoded_route = unquote(route)
+    if (
+        not decoded_route.startswith("/api/")
+        or decoded_route.startswith("//")
+        or "\\" in decoded_route
+        or any(part in (".", "..") for part in decoded_route.split("/"))
+        or any(ord(char) < 32 for char in decoded_route)
+    ):
+        raise FactoryError("unsafe_transaction_route")
+    return route
 
 
 def _origin(url):
@@ -193,10 +213,11 @@ def normalize(base_url, issue):
     route = issue.get("transaction") or "unknown"
     if not isinstance(route, str):
         raise BugsinkError()
-    try:
-        route = safe_path(route)
-    except FactoryError:
-        route = "unsafe-path"
+    if route != "unknown":
+        try:
+            route = _safe_transaction_route(route)
+        except FactoryError:
+            route = "unsafe-path"
     route = route[:100]
 
     report_url = f"{base_url.rstrip('/')}/issues/{bugsink_id}/"

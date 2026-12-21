@@ -272,8 +272,8 @@ class GitHubClient:
     def find_issue_by_marker(self, marker):
         """Search for an open issue containing the given HTML marker in its body."""
 
-        query = f"repo:{self.repository} is:issue {quote(marker, safe='')}"
-        result = self.api(f"search/issues?q={query}")
+        query = urlencode({"q": f"repo:{self.repository} is:issue {marker}"})
+        result = self.api(f"search/issues?{query}")
         items = result.get("items", [])
         if not isinstance(items, list):
             return None
