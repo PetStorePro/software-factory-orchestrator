@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 from orchestrator.audit_logger import AuditLogger
@@ -36,6 +37,19 @@ class SecurityTests(unittest.TestCase):
             with self.subTest(paths=list(changes)), self.assertRaises(FactoryError):
                 validate_changes(changes)
         validate_changes({"src/app.jsx": b"export default 42;"})
+
+    def test_issue_marker_search_url_encodes_query(self):
+        github = GitHubClient("test/app", self.audit)
+        marker = "<!-- bugsink:PETSTORE-PRO-BACKEND-1 -->"
+        with patch.object(github, "api", return_value={"items": []}) as api:
+            self.assertIsNone(github.find_issue_by_marker(marker))
+
+        endpoint = api.call_args.args[0]
+        self.assertNotIn(" ", endpoint)
+        self.assertEqual(
+            parse_qs(urlsplit(endpoint).query),
+            {"q": [f"repo:test/app is:issue {marker}"]},
+        )
 
     def test_strict_review_validation_and_inline_positions(self):
         good = {

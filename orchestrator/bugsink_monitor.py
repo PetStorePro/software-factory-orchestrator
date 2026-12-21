@@ -8,9 +8,17 @@ from pathlib import Path
 from .audit_logger import AuditLogger
 from .bugsink import BugsinkClient, BugsinkError, normalize
 from .config import FactoryConfig
-from .github_client import GitHubClient
-from .process import FactoryError
+from .github_client import GitHubClient, GitHubError
+from .process import FactoryError, Stopped
 from .state_manager import atomic_json
+
+AUTO_READY_ROUTE_PREFIXES = (
+    "/api/alerts",
+    "/api/dashboard",
+    "/api/inventory",
+    "/api/products",
+    "/api/sales",
+)
 
 
 def utcnow():
@@ -21,6 +29,7 @@ def utcnow():
 class BugsinkState:
     """Hold the Bugsink-to-GitHub mapping and daily count."""
 
+    baseline_complete: bool = False
     baseline_ids: list[str] = field(default_factory=list)
     created: dict[str, int] = field(default_factory=dict)
     seen: set[str] = field(default_factory=set)
@@ -45,6 +54,9 @@ class BugsinkMonitor:
         try:
             data = json.loads(self.state_file.read_text())
             return BugsinkState(
+                baseline_complete=data.get(
+                    "baseline_complete", "baseline_ids" in data
+                ),
                 baseline_ids=data.get("baseline_ids", []),
                 created=data.get("created", {}),
                 seen=set(data.get("seen", [])),
@@ -58,6 +70,7 @@ class BugsinkMonitor:
         atomic_json(
             self.state_file,
             {
+                "baseline_complete": state.baseline_complete,
                 "baseline_ids": state.baseline_ids,
                 "created": state.created,
                 "seen": list(state.seen),
@@ -83,10 +96,11 @@ class BugsinkMonitor:
 
         state = self._load_state()
 
-        if not state.baseline_ids:
+        if not state.baseline_complete:
             issues = self._fetch_issues()
             state.baseline_ids = [issue.get("friendly_id") or issue.get("id", "") for issue in issues if isinstance(issue, dict)]
             state.seen.update(state.baseline_ids)
+            state.baseline_complete = True
             self._save_state(state)
             self.audit.write(
                 actor="orchestrator",
@@ -121,10 +135,7 @@ class BugsinkMonitor:
 
         to_create = candidates[:remaining]
         for report, bugsink_id in to_create:
-            try:
-                self._create_ticket(report, bugsink_id, state)
-            except (FactoryError, OSError, ValueError, KeyError, TypeError):
-                continue
+            self._create_ticket(report, bugsink_id, state)
 
         for _, bugsink_id in candidates[remaining:]:
             pass
@@ -142,21 +153,13 @@ class BugsinkMonitor:
 
     def _create_ticket(self, report, bugsink_id, state):
         marker = f"<!-- bugsink:{bugsink_id} -->"
-        existing = self.github.find_issue_by_marker(marker)
-        if existing:
-            state.created[bugsink_id] = existing["number"]
-            state.seen.add(bugsink_id)
-            self.audit.write(
-                actor="orchestrator",
-                action="bugsink_ticket_existing",
-                bugsink_id=bugsink_id,
-                issue=existing["number"],
-                status="recovered",
-            )
-            return
-
-        title = f"Bugsink: {report.exception_type} at {report.route}"
-        body = f"""Bugsink report: {report.report_url}
+        try:
+            existing = self.github.find_issue_by_marker(marker)
+            if existing:
+                issue_number = existing["number"]
+            else:
+                title = f"Bugsink: {report.exception_type} at {report.route}"
+                body = f"""Bugsink report: {report.report_url}
 
 - Exception: {report.exception_type}
 - Route: {report.route}
@@ -164,15 +167,67 @@ class BugsinkMonitor:
 
 {marker}
 """
-        issue = self.github.create_issue(title, body, [self.config.issue_label])
-        state.created[bugsink_id] = issue["number"]
+                labels = self._ticket_labels(report)
+                issue = self.github.create_issue(title, body, labels)
+                issue_number = issue["number"]
+        except Stopped:
+            raise
+        except (FactoryError, OSError, ValueError, KeyError, TypeError) as error:
+            failure = {
+                "actor": "orchestrator",
+                "action": "bugsink_ticket_creation_failed",
+                "bugsink_id": bugsink_id,
+                "error_code": self._ticket_error_code(error),
+                "status": "failed",
+            }
+            http_status = getattr(error, "http_status", None)
+            if isinstance(http_status, int) and 100 <= http_status <= 599:
+                failure["http_status"] = http_status
+            self.audit.write(**failure)
+            return
+
+        state.created[bugsink_id] = issue_number
         state.seen.add(bugsink_id)
-        state.count += 1
+        if not existing:
+            state.count += 1
+            action = "bugsink_ticket_created"
+            status = "success"
+        else:
+            action = "bugsink_ticket_existing"
+            status = "recovered"
         self.audit.write(
             actor="orchestrator",
-            action="bugsink_ticket_created",
+            action=action,
             bugsink_id=bugsink_id,
-            issue=issue["number"],
-            report_url=report.report_url,
-            status="success",
+            issue=issue_number,
+            status=status,
+            **(
+                {
+                    "report_url": report.report_url,
+                    "auto_ready": self.config.issue_label in labels,
+                }
+                if not existing
+                else {}
+            ),
         )
+
+    @staticmethod
+    def _ticket_error_code(error):
+        if isinstance(error, GitHubError):
+            return "github_request_failed"
+        if isinstance(error, OSError):
+            return "io_error"
+        if isinstance(error, (ValueError, KeyError, TypeError)):
+            return "invalid_github_response"
+        return "factory_error"
+
+    def _ticket_labels(self, report):
+        labels = ["bug"]
+        route = report.route
+        is_known_business_route = any(
+            route == prefix or route.startswith(f"{prefix}/")
+            for prefix in AUTO_READY_ROUTE_PREFIXES
+        )
+        if is_known_business_route and self.config.issue_label not in labels:
+            labels.append(self.config.issue_label)
+        return labels

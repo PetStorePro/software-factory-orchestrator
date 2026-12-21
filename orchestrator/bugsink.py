@@ -3,14 +3,13 @@
 from dataclasses import dataclass
 import json
 import os
-from pathlib import PurePosixPath
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+from urllib.parse import unquote, urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .audit_logger import AuditLogger
 from .process import FactoryError
-from .security import safe_path, scan_secret
+from .security import scan_secret
 
 
 @dataclass(frozen=True)
@@ -33,15 +32,86 @@ class BugsinkError(FactoryError):
         self.http_status = http_status
 
 
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, request, file, code, message, headers, new_url):
+        return None
+
+
+HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+
+
+def _safe_transaction_route(route):
+    if " " in route:
+        method, route = route.split(" ", 1)
+        if method not in HTTP_METHODS:
+            raise FactoryError("unsafe_transaction_route")
+    decoded_route = unquote(route)
+    if (
+        not decoded_route.startswith("/api/")
+        or decoded_route.startswith("//")
+        or "\\" in decoded_route
+        or any(part in (".", "..") for part in decoded_route.split("/"))
+        or any(ord(char) < 32 for char in decoded_route)
+    ):
+        raise FactoryError("unsafe_transaction_route")
+    return route
+
+
+def _origin(url):
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise BugsinkError()
+    try:
+        port = parsed.port
+    except ValueError:
+        raise BugsinkError() from None
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    return parsed.scheme.lower(), parsed.hostname.lower(), port
+
+
 class BugsinkClient:
     """Read Bugsink issues for a single project using a read-only project token."""
 
     def __init__(self, base_url, project_id, audit, stop=lambda: False):
+        try:
+            parsed_base_url = urlsplit(base_url)
+            self.origin = _origin(base_url)
+        except (TypeError, ValueError):
+            raise BugsinkError() from None
+        if (
+            parsed_base_url.path not in ("", "/")
+            or parsed_base_url.query
+            or parsed_base_url.fragment
+        ):
+            raise BugsinkError()
         self.base_url = base_url.rstrip("/")
         self.project_id = project_id
         self.audit = audit
         self.stop = stop
         self.api_path = "/api/canonical/0/issues/"
+        self.opener = build_opener(_NoRedirectHandler())
+
+    def _validated_api_url(self, url):
+        if not isinstance(url, str):
+            raise BugsinkError()
+        resolved = urljoin(f"{self.base_url}{self.api_path}", url)
+        try:
+            parsed = urlsplit(resolved)
+            if (
+                _origin(resolved) != self.origin
+                or parsed.path != self.api_path
+                or parsed.fragment
+            ):
+                raise BugsinkError()
+        except (TypeError, ValueError):
+            raise BugsinkError() from None
+        return resolved
 
     def issues(self):
         """Fetch all unresolved issues for the configured project, following pagination."""
@@ -52,6 +122,7 @@ class BugsinkClient:
         max_pages = 50
 
         while url and url not in seen_urls and len(seen_urls) < max_pages:
+            url = self._validated_api_url(url)
             seen_urls.add(url)
             self.audit.write(
                 actor="orchestrator",
@@ -76,7 +147,15 @@ class BugsinkClient:
                     endpoint=self.api_path,
                     status="success",
                 )
-            except (HTTPError, URLError, OSError, ValueError, KeyError, TypeError) as error:
+            except (
+                BugsinkError,
+                HTTPError,
+                URLError,
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+            ) as error:
                 self.audit.write(
                     actor="orchestrator",
                     action="bugsink_request",
@@ -93,12 +172,10 @@ class BugsinkClient:
 
         if self.stop():
             raise FactoryError("shutdown_requested")
+        url = self._validated_api_url(url)
         token = os.environ.get("BUGSINK_TOKEN", "")
         if not token:
             raise FactoryError("bugsink_token_missing")
-        parsed = urlparse(url)
-        if not parsed.scheme or not parsed.netloc:
-            raise BugsinkError()
         request = Request(
             url,
             headers={
@@ -107,7 +184,7 @@ class BugsinkClient:
             },
         )
         try:
-            with urlopen(request, timeout=timeout) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 data = response.read()
                 return json.loads(data.decode("utf-8"))
         except HTTPError as error:
@@ -136,10 +213,11 @@ def normalize(base_url, issue):
     route = issue.get("transaction") or "unknown"
     if not isinstance(route, str):
         raise BugsinkError()
-    try:
-        route = safe_path(route)
-    except FactoryError:
-        route = "unsafe-path"
+    if route != "unknown":
+        try:
+            route = _safe_transaction_route(route)
+        except FactoryError:
+            route = "unsafe-path"
     route = route[:100]
 
     report_url = f"{base_url.rstrip('/')}/issues/{bugsink_id}/"

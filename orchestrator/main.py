@@ -186,7 +186,10 @@ def factory(args):
                 raise
             base_exists = False
         developer.check()  # Local help and existing login status only, no model call.
-        missing = ((LABELS - {"ai-ready"}) | {config.issue_label}) - {
+        required_labels = (LABELS - {"ai-ready"}) | {config.issue_label}
+        if config.bugsink_url and config.bugsink_project_id:
+            required_labels.add("bug")
+        missing = required_labels - {
             label["name"] for label in github.listing("labels")
         }
         report = {
