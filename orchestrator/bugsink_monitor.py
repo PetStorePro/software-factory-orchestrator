@@ -21,6 +21,7 @@ def utcnow():
 class BugsinkState:
     """Hold the Bugsink-to-GitHub mapping and daily count."""
 
+    baseline_complete: bool = False
     baseline_ids: list[str] = field(default_factory=list)
     created: dict[str, int] = field(default_factory=dict)
     seen: set[str] = field(default_factory=set)
@@ -45,6 +46,9 @@ class BugsinkMonitor:
         try:
             data = json.loads(self.state_file.read_text())
             return BugsinkState(
+                baseline_complete=data.get(
+                    "baseline_complete", "baseline_ids" in data
+                ),
                 baseline_ids=data.get("baseline_ids", []),
                 created=data.get("created", {}),
                 seen=set(data.get("seen", [])),
@@ -58,6 +62,7 @@ class BugsinkMonitor:
         atomic_json(
             self.state_file,
             {
+                "baseline_complete": state.baseline_complete,
                 "baseline_ids": state.baseline_ids,
                 "created": state.created,
                 "seen": list(state.seen),
@@ -83,10 +88,11 @@ class BugsinkMonitor:
 
         state = self._load_state()
 
-        if not state.baseline_ids:
+        if not state.baseline_complete:
             issues = self._fetch_issues()
             state.baseline_ids = [issue.get("friendly_id") or issue.get("id", "") for issue in issues if isinstance(issue, dict)]
             state.seen.update(state.baseline_ids)
+            state.baseline_complete = True
             self._save_state(state)
             self.audit.write(
                 actor="orchestrator",

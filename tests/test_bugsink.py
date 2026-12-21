@@ -189,8 +189,81 @@ class TestBugsinkMonitor(unittest.TestCase):
             state_file = runtime / "bugsink-state.json"
             self.assertTrue(state_file.exists())
             state = json.loads(state_file.read_text())
+            self.assertTrue(state["baseline_complete"])
             self.assertEqual(state["baseline_ids"], ["A"])
             self.assertEqual(len(github.issues), 0)
+
+    def test_empty_baseline_does_not_block_later_new_issue(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime = Path(tmpdir)
+            config = FactoryConfig(
+                repository="test/app",
+                bugsink_url="https://bugsink.example.com",
+                bugsink_project_id=1,
+                bugsink_per_cycle=1,
+                bugsink_per_day=3,
+            )
+            github = FakeGitHub()
+            audit = AuditLogger(runtime / "audit.jsonl")
+            new_issue = {
+                "id": "b",
+                "friendly_id": "B",
+                "first_seen": "2026-12-15T11:00:00Z",
+                "last_seen": "2026-12-15T11:00:00Z",
+                "calculated_type": "NullPointerException",
+                "transaction": "/api/products",
+            }
+
+            with patch.object(
+                BugsinkMonitor,
+                "_fetch_issues",
+                side_effect=[[], [new_issue]],
+            ):
+                monitor = BugsinkMonitor(config, runtime, github, audit)
+                monitor.poll()
+
+                state_file = runtime / "bugsink-state.json"
+                state = json.loads(state_file.read_text())
+                self.assertTrue(state["baseline_complete"])
+                self.assertEqual(state["baseline_ids"], [])
+                self.assertEqual(github.issues, {})
+
+                monitor.poll()
+
+            self.assertEqual(len(github.issues), 1)
+            self.assertEqual(
+                list(github.issues.values())[0]["title"],
+                "Bugsink: NullPointerException at /api/products",
+            )
+
+    def test_legacy_empty_baseline_state_is_treated_as_complete(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime = Path(tmpdir)
+            config = FactoryConfig(
+                repository="test/app",
+                bugsink_url="https://bugsink.example.com",
+                bugsink_project_id=1,
+            )
+            state_file = runtime / "bugsink-state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "baseline_ids": [],
+                        "created": {},
+                        "seen": [],
+                        "day": "2026-12-15",
+                        "count": 0,
+                    }
+                )
+            )
+            monitor = BugsinkMonitor(
+                config,
+                runtime,
+                FakeGitHub(),
+                AuditLogger(runtime / "audit.jsonl"),
+            )
+
+            self.assertTrue(monitor._load_state().baseline_complete)
 
     def test_new_issue_creates_ticket(self):
         with tempfile.TemporaryDirectory() as tmpdir:
