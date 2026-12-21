@@ -8,7 +8,12 @@ import unittest
 from unittest.mock import patch
 
 from orchestrator.audit_logger import AuditLogger
-from orchestrator.bugsink import BugsinkClient, BugsinkError, normalize
+from orchestrator.bugsink import (
+    BugsinkClient,
+    BugsinkError,
+    _NoRedirectHandler,
+    normalize,
+)
 from orchestrator.bugsink_monitor import BugsinkMonitor, BugsinkState
 from orchestrator.config import FactoryConfig
 from orchestrator.process import FactoryError
@@ -44,14 +49,30 @@ class FakeTransport:
         self.responses = responses
         self.calls = []
 
-    def __call__(self, url, headers, timeout):
-        self.calls.append((url, headers))
+    def open(self, request, timeout):
+        self.calls.append(
+            (request.full_url, dict(request.header_items()), timeout)
+        )
         if not self.responses:
             raise OSError("No responses configured")
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
-        return response
+        return FakeResponse(response)
+
+
+class FakeResponse:
+    def __init__(self, body):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return None
+
+    def read(self):
+        return self.body
 
 
 class TestBugsinkClient(unittest.TestCase):
@@ -75,14 +96,13 @@ class TestBugsinkClient(unittest.TestCase):
                 ).encode()
             ]
         )
-        with patch("orchestrator.bugsink.urlopen", side_effect=transport):
-            os.environ["BUGSINK_TOKEN"] = "test-token"
-            audit = AuditLogger(tempfile.mktemp())
-            client = BugsinkClient("https://bugsink.example.com", 1, audit)
-            issues = client.issues()
-            self.assertEqual(len(issues), 1)
-            self.assertEqual(issues[0]["friendly_id"], "ISSUE-1")
-            del os.environ["BUGSINK_TOKEN"]
+        with patch("orchestrator.bugsink.build_opener", return_value=transport):
+            with patch.dict(os.environ, {"BUGSINK_TOKEN": "test-token"}):
+                audit = AuditLogger(tempfile.mktemp())
+                client = BugsinkClient("https://bugsink.example.com", 1, audit)
+                issues = client.issues()
+                self.assertEqual(len(issues), 1)
+                self.assertEqual(issues[0]["friendly_id"], "ISSUE-1")
 
     def test_issues_pagination(self):
         transport = FakeTransport(
@@ -93,34 +113,71 @@ class TestBugsinkClient(unittest.TestCase):
                         "next": "https://bugsink.example.com/api/canonical/0/issues/?cursor=xyz",
                     }
                 ).encode(),
-                json.dumps({"results": [{"id": "b", "friendly_id": "B"}], "next": None}).encode(),
+                json.dumps(
+                    {"results": [{"id": "b", "friendly_id": "B"}], "next": None}
+                ).encode(),
             ]
         )
-        with patch("orchestrator.bugsink.urlopen", side_effect=transport):
-            os.environ["BUGSINK_TOKEN"] = "test-token"
-            audit = AuditLogger(tempfile.mktemp())
-            client = BugsinkClient("https://bugsink.example.com", 1, audit)
-            issues = client.issues()
-            self.assertEqual(len(issues), 2)
-            del os.environ["BUGSINK_TOKEN"]
+        with patch("orchestrator.bugsink.build_opener", return_value=transport):
+            with patch.dict(os.environ, {"BUGSINK_TOKEN": "test-token"}):
+                audit = AuditLogger(tempfile.mktemp())
+                client = BugsinkClient("https://bugsink.example.com", 1, audit)
+                issues = client.issues()
+                self.assertEqual(len(issues), 2)
+
+    def test_off_origin_pagination_url_is_rejected_before_credentials_are_sent(self):
+        transport = FakeTransport(
+            [
+                json.dumps(
+                    {
+                        "results": [{"id": "a", "friendly_id": "A"}],
+                        "next": "https://attacker.example/api/canonical/0/issues/?cursor=xyz",
+                    }
+                ).encode()
+            ]
+        )
+        with patch("orchestrator.bugsink.build_opener", return_value=transport):
+            with patch.dict(os.environ, {"BUGSINK_TOKEN": "test-token"}):
+                audit = AuditLogger(tempfile.mktemp())
+                client = BugsinkClient("https://bugsink.example.com", 1, audit)
+                with self.assertRaises(BugsinkError):
+                    client.issues()
+
+        self.assertEqual(len(transport.calls), 1)
+        requested_url, headers, _ = transport.calls[0]
+        self.assertTrue(requested_url.startswith("https://bugsink.example.com/"))
+        self.assertEqual(headers["Authorization"], "Bearer test-token")
+
+    def test_redirects_are_not_followed(self):
+        handler = _NoRedirectHandler()
+
+        self.assertIsNone(
+            handler.redirect_request(
+                None,
+                None,
+                302,
+                "Found",
+                {},
+                "https://attacker.example/collect",
+            )
+        )
 
     def test_issues_malformed_json(self):
         transport = FakeTransport([b"not json"])
-        with patch("orchestrator.bugsink.urlopen", side_effect=transport):
-            os.environ["BUGSINK_TOKEN"] = "test-token"
-            audit = AuditLogger(tempfile.mktemp())
-            client = BugsinkClient("https://bugsink.example.com", 1, audit)
-            with self.assertRaises(BugsinkError):
-                client.issues()
-            del os.environ["BUGSINK_TOKEN"]
+        with patch("orchestrator.bugsink.build_opener", return_value=transport):
+            with patch.dict(os.environ, {"BUGSINK_TOKEN": "test-token"}):
+                audit = AuditLogger(tempfile.mktemp())
+                client = BugsinkClient("https://bugsink.example.com", 1, audit)
+                with self.assertRaises(BugsinkError):
+                    client.issues()
 
     def test_issues_missing_token(self):
-        if "BUGSINK_TOKEN" in os.environ:
-            del os.environ["BUGSINK_TOKEN"]
-        audit = AuditLogger(tempfile.mktemp())
-        client = BugsinkClient("https://bugsink.example.com", 1, audit)
-        with self.assertRaises(FactoryError):
-            client.issues()
+        with patch.dict(os.environ):
+            os.environ.pop("BUGSINK_TOKEN", None)
+            audit = AuditLogger(tempfile.mktemp())
+            client = BugsinkClient("https://bugsink.example.com", 1, audit)
+            with self.assertRaises(FactoryError):
+                client.issues()
 
 
 class TestNormalize(unittest.TestCase):
